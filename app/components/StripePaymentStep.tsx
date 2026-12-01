@@ -7,6 +7,7 @@ import { Elements, PaymentElement, useElements, useStripe } from '@stripe/react-
 import { useCart } from './CartProvider';
 import { OrderAgreement } from './OrderAgreement';
 import { CancelOrder } from './CancelOrder';
+import { clearReservationToken, forgetCheckoutAttempt } from '../lib/reservation-token';
 
 // loadStripe once at module scope (idempotent). Gated on the key: calling
 // loadStripe('') throws an uncaught IntegrationError, and this module is
@@ -29,6 +30,7 @@ const appearance: Appearance = {
 
 interface Props {
   clientSecret: string;
+  reservationToken: string;
   reference?: string;
   method: 'delivery' | 'pickup';
   collection?: { address: string | null; note: string | null } | null;
@@ -43,7 +45,7 @@ export function StripePaymentStep(props: Props) {
   );
 }
 
-function PaymentForm({ reference, method, collection, onEdit }: Props) {
+function PaymentForm({ reservationToken, reference, method, collection, onEdit }: Props) {
   const stripe = useStripe();
   const elements = useElements();
   const router = useRouter();
@@ -70,7 +72,7 @@ function PaymentForm({ reference, method, collection, onEdit }: Props) {
       // sessionStorage unavailable — success page falls back to ref + generic copy.
     }
 
-    const { error: payError } = await stripe.confirmPayment({
+    const { error: payError, paymentIntent } = await stripe.confirmPayment({
       elements,
       confirmParams: { return_url: `${window.location.origin}/checkout/success${q}` },
       redirect: 'if_required',
@@ -80,6 +82,11 @@ function PaymentForm({ reference, method, collection, onEdit }: Props) {
       setError(payError.message ?? 'Payment could not be completed. Please try again.');
       setSubmitting(false);
       return;
+    }
+    // Stripe confirmed this payment directly, so its reservation token is finished.
+    // Any other status waits for the confirmation page's check.
+    if (paymentIntent?.status === 'succeeded') {
+      if (clearReservationToken(reservationToken)) forgetCheckoutAttempt();
     }
     // No redirect required → success. Clear the cart and go to confirmation.
     clear();

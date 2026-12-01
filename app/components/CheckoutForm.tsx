@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useActionState, useEffect, useState } from 'react';
+import { useActionState, useEffect, useRef, useState } from 'react';
 import { useCart } from './CartProvider';
 import { ProductIcon } from './ProductIcon';
 import { ProductImage } from './ProductImage';
@@ -11,6 +11,13 @@ import { StripePaymentStep } from './StripePaymentStep';
 import { OrderAgreement } from './OrderAgreement';
 import { CancelOrder } from './CancelOrder';
 import { computeShipping } from '../lib/shipping';
+import {
+  beginCheckoutSubmission,
+  clearReservationToken,
+  forgetCheckoutAttempt,
+  getOrCreateReservationToken,
+  rememberCheckoutAttempt,
+} from '../lib/reservation-token';
 
 const initialState: PlaceOrderState = { status: 'idle' };
 
@@ -58,21 +65,6 @@ function Field({
   );
 }
 
-// A stable per-checkout token so the buyer can re-claim/extend their own stock
-// hold across edit + retry. Persisted in sessionStorage; falls back to an
-// in-memory value if storage is blocked.
-function getOrCreateReservationToken(): string {
-  try {
-    const existing = sessionStorage.getItem('blg-reservation-token');
-    if (existing) return existing;
-    const token = crypto.randomUUID();
-    sessionStorage.setItem('blg-reservation-token', token);
-    return token;
-  } catch {
-    return crypto.randomUUID();
-  }
-}
-
 export function CheckoutForm({ deliveryBase, paymentEnabled }: { deliveryBase: number; paymentEnabled: boolean }) {
   const { items, totalPrice, totalCount, clear, unavailableIds, refreshAvailability } = useCart();
   const router = useRouter();
@@ -95,9 +87,35 @@ export function CheckoutForm({ deliveryBase, paymentEnabled }: { deliveryBase: n
     setReservationToken(getOrCreateReservationToken());
   }, []);
 
+  // A new submission supersedes any earlier order before it's dispatched, so an older
+  // payment return can't retire the token this submission claims with.
+  const submittedToken = useRef('');
+  function submitCheckout(formData: FormData) {
+    const token = beginCheckoutSubmission();
+    submittedToken.current = token;
+    setReservationToken(token);
+    formData.set('reservation_token', token);
+    formAction(formData);
+  }
+
+  // Remember which order this token is now paying for, so a later payment return
+  // can be matched to it. A newer order replaces an older one. Runs only for a new
+  // server result, so an older order on screen is never linked to a newer token.
+  useEffect(() => {
+    if (state.status === 'success' && state.reference && state.paymentIntentId && submittedToken.current) {
+      rememberCheckoutAttempt({
+        token: submittedToken.current,
+        reference: state.reference,
+        paymentIntentId: state.paymentIntentId,
+      });
+    }
+  }, [state]);
+
   // Fallback success (no Stripe): behave like before — store + redirect.
   useEffect(() => {
     if (state.status !== 'success' || state.clientSecret) return;
+    // The server has just completed this submission, so its token is finished.
+    if (clearReservationToken(submittedToken.current)) forgetCheckoutAttempt();
     try {
       sessionStorage.setItem(
         'blg-last-order',
@@ -153,7 +171,7 @@ export function CheckoutForm({ deliveryBase, paymentEnabled }: { deliveryBase: n
   return (
     <div className="flex flex-col lg:flex-row gap-10">
       {/* Details form */}
-      <form action={formAction} className={`flex-1 flex flex-col gap-5 ${inPayment ? 'hidden' : ''}`} noValidate>
+      <form action={submitCheckout} className={`flex-1 flex flex-col gap-5 ${inPayment ? 'hidden' : ''}`} noValidate>
         <input
           type="hidden"
           name="items"
@@ -311,6 +329,7 @@ export function CheckoutForm({ deliveryBase, paymentEnabled }: { deliveryBase: n
             <StripePaymentStep
               key={state.clientSecret}
               clientSecret={state.clientSecret}
+              reservationToken={reservationToken}
               reference={state.reference}
               method={state.fulfilmentMethod ?? method}
               collection={state.collection}
