@@ -1,6 +1,15 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { isOrderPaymentConfirmed } from '../../lib/orders';
+import {
+  clearReservationToken,
+  forgetCheckoutAttempt,
+  readCheckoutAttempt,
+} from '../../lib/reservation-token';
+
+// The payment webhook can land just after the buyer returns, so check a few times.
+const CONFIRMATION_CHECK_DELAYS_MS = [0, 2000, 5000];
 
 interface LastOrder {
   reference: string | null;
@@ -40,6 +49,34 @@ export function OrderConfirmation({ fallbackRef }: { fallbackRef?: string }) {
   }, []);
   /* eslint-enable react-hooks/set-state-in-effect */
 
+  // Retire the reservation token only when this tab's own order is recorded as
+  // paid. The URL only says which order to look for; it's never the evidence.
+  useEffect(() => {
+    const attempt = readCheckoutAttempt();
+    if (!attempt || attempt.reference !== fallbackRef) return;
+    let cancelled = false;
+    void (async () => {
+      for (const delay of CONFIRMATION_CHECK_DELAYS_MS) {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        if (cancelled) return;
+        let confirmed = false;
+        try {
+          confirmed = await isOrderPaymentConfirmed(attempt.reference, attempt.paymentIntentId);
+        } catch {
+          // Treated as not confirmed yet: the token stays.
+        }
+        if (confirmed) {
+          if (cancelled) return;
+          if (clearReservationToken(attempt.token)) forgetCheckoutAttempt();
+          return;
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [fallbackRef]);
+
   const matchedOrder =
     order && (order.reference ?? null) === (fallbackRef ?? null) ? order : null;
   const reference = matchedOrder?.reference ?? fallbackRef;
@@ -50,8 +87,8 @@ export function OrderConfirmation({ fallbackRef }: { fallbackRef?: string }) {
   if (checked && redirectStatus && redirectStatus !== 'succeeded') {
     return (
       <p className="font-body text-base text-ink-light max-w-md leading-relaxed" role="alert">
-        Your payment wasn&apos;t completed. Please return to the checkout and try again — you
-        haven&apos;t been charged.
+        We couldn&apos;t confirm your payment. Please return to the checkout to try again, or check
+        your email for a confirmation if you think it went through.
       </p>
     );
   }

@@ -8,6 +8,7 @@ import { computeShipping } from './shipping';
 import { flipProductsSoldOut } from './fulfilment';
 import { isStripeConfigured, getStripe } from './stripe';
 import { isSupabaseConfigured, createReadClient, createServiceClient } from './supabase';
+import { isReservationToken } from './reservation-token';
 
 export interface PlaceOrderState {
   status: 'idle' | 'success' | 'error';
@@ -20,6 +21,8 @@ export interface PlaceOrderState {
   fulfilmentMethod?: 'delivery' | 'pickup';
   /** Present when payment is required (Stripe configured): the Payment Element secret. */
   clientSecret?: string;
+  /** The PaymentIntent behind clientSecret, so a later return can be checked against the order. */
+  paymentIntentId?: string;
 }
 
 interface OrderLine {
@@ -41,7 +44,8 @@ const CHECKOUT_RATE_WINDOW_S = 300; // 5 minutes
 // One-of-a-kind stock: how long a checkout holds a piece while the buyer pays.
 // Self-expiring, so an abandoned checkout frees the item after this window.
 const RESERVATION_MINUTES = 15;
-const UUID_RE = /^[0-9a-f-]{36}$/i;
+// A claim that hasn't answered within this time counts as failed (fail closed).
+const CLAIM_TIMEOUT_MS = 8000;
 
 function str(formData: FormData, key: string): string {
   const v = formData.get(key);
@@ -84,32 +88,55 @@ async function isRateLimited(): Promise<boolean> {
   }
 }
 
-// Normalise the client's reservation token: a UUID, or a fresh server-minted one.
-function validReservationToken(raw: string): string {
-  return UUID_RE.test(raw) ? raw : crypto.randomUUID();
-}
-
 // Atomically reserve each product for this checkout token (a self-expiring hold),
 // so a concurrent buyer can't pay for the same one-of-a-kind piece. Returns the
 // product ids that could NOT be claimed (sold out, or held by someone else).
-// Fails OPEN on an RPC error (missing pre-migration / transient) so a claim
-// outage degrades to today's behaviour rather than blocking every sale.
-async function claimProducts(token: string, productIds: string[]): Promise<string[]> {
+// Fails CLOSED: an RPC error or timeout means the hold could not be confirmed,
+// so the item is treated as unavailable and no order or payment can go ahead
+// without a hold (SEC-03B/C). `errored` lets the caller say "try again".
+async function claimProducts(
+  token: string,
+  productIds: string[],
+): Promise<{ unavailable: string[]; errored: boolean }> {
   const svc = createServiceClient();
   const failed: string[] = [];
+  let errored = false;
   for (const id of [...new Set(productIds)]) {
-    const { data, error } = await svc.rpc('claim_product', {
-      p_id: id,
-      p_token: token,
-      p_minutes: RESERVATION_MINUTES,
-    });
+    const { data, error } = await svc
+      .rpc('claim_product', {
+        p_id: id,
+        p_token: token,
+        p_minutes: RESERVATION_MINUTES,
+      })
+      .abortSignal(AbortSignal.timeout(CLAIM_TIMEOUT_MS));
     if (error) {
-      console.error('[order] claim_product failed (allowing) for', id, error.message);
-      continue; // fail open on infra error
+      console.error('[order] claim_product failed (blocking) for', id, error.message);
+      failed.push(id); // fail closed: never sell an item without a confirmed hold
+      errored = true;
+      continue;
     }
     if (data !== true) failed.push(id);
   }
-  return failed;
+  return { unavailable: failed, errored };
+}
+
+// True only when the signed payment webhook has recorded this exact order and
+// PaymentIntent as paid. Needs both values, returns nothing else, and reads only.
+export async function isOrderPaymentConfirmed(reference: string, paymentIntentId: string): Promise<boolean> {
+  const orderNumber = /^BLG-(\d{1,15})$/.exec(String(reference))?.[1];
+  if (!orderNumber || !/^pi_[A-Za-z0-9_]{1,255}$/.test(String(paymentIntentId))) return false;
+  if (!process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) return false;
+  try {
+    const { data, error } = await createServiceClient()
+      .from('orders')
+      .select('paid_at')
+      .eq('order_number', orderNumber)
+      .eq('stripe_payment_intent', paymentIntentId)
+      .maybeSingle();
+    return !error && Boolean(data?.paid_at);
+  } catch {
+    return false;
+  }
 }
 
 export async function createOrderAndIntent(
@@ -124,6 +151,17 @@ export async function createOrderAndIntent(
     };
   }
 
+  // Refuse legacy and malformed reservation tokens before any claim, order or
+  // payment step (SEC-04-D43). A page loaded before this change recovers on refresh.
+  const reservationToken = str(formData, 'reservation_token');
+  if (!isReservationToken(reservationToken)) {
+    console.warn('[order] reservation token refused'); // never log the value
+    return {
+      status: 'error',
+      message: "Your checkout session has expired — please refresh the page to continue. If you've already paid for an order, check your email for its confirmation first.",
+    };
+  }
+
   const name = str(formData, 'name');
   const email = str(formData, 'email');
   const phone = str(formData, 'phone');
@@ -135,7 +173,6 @@ export async function createOrderAndIntent(
   const recipientName = str(formData, 'recipient_name');
   // A gift is always a delivery — never honour it for pickup.
   const isGift = !isPickup && formData.get('is_gift') === 'true';
-  const reservationToken = validReservationToken(str(formData, 'reservation_token'));
 
   const fieldErrors: Record<string, string> = {};
   if (!name) fieldErrors.name = 'Please enter your name.';
@@ -201,11 +238,35 @@ export async function createOrderAndIntent(
     return { status: 'error', message: 'Your basket is empty — add an item before checking out.' };
   }
 
+  // A database is configured but the server key isn't: holds can't be taken,
+  // so refuse rather than fall through to the no-database demo path below
+  // (which would tell the customer the order was placed without saving it).
+  if (process.env.NEXT_PUBLIC_SUPABASE_URL && !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+    console.error('[order] service role missing — refusing checkout');
+    return {
+      status: 'error',
+      message: "Sorry, checkout isn't available right now — please try again later.",
+    };
+  }
+
   // Reserve the one-of-a-kind pieces for this checkout before creating the order
   // or taking payment, so two buyers can't pay for the same item. Service-role
   // only; the RPC self-expires the hold after RESERVATION_MINUTES.
   if (process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY) {
-    const unclaimed = await claimProducts(reservationToken, items.map((l) => l.productId));
+    let claim: { unavailable: string[]; errored: boolean };
+    try {
+      claim = await claimProducts(reservationToken, items.map((l) => l.productId));
+    } catch (e) {
+      console.error('[order] claim_product threw (blocking):', e);
+      claim = { unavailable: [], errored: true };
+    }
+    const { unavailable: unclaimed, errored } = claim;
+    if (errored) {
+      return {
+        status: 'error',
+        message: "Sorry, we couldn't reserve your items just now — please try again in a moment.",
+      };
+    }
     if (unclaimed.length > 0) {
       const names = [...new Set(items.filter((l) => unclaimed.includes(l.productId)).map((l) => l.name))];
       const pronoun = names.length > 1 ? 'them' : 'it';
@@ -340,6 +401,7 @@ export async function createOrderAndIntent(
           collection,
           fulfilmentMethod: isPickup ? 'pickup' : 'delivery',
           clientSecret: intent.client_secret ?? undefined,
+          paymentIntentId: intent.id,
         };
       } catch (payErr) {
         console.error('[order] saved OK but PaymentIntent creation failed:', payErr, { reference });
@@ -367,7 +429,7 @@ export async function createOrderAndIntent(
     // A database write failed (order/items insert, or a settings read). No
     // payment has been taken — the Payment Element is only revealed on a
     // successful save — so fail honestly rather than falsely confirming an order
-    // that was never recorded. The customer can safely retry; nothing was charged.
+    // that was never recorded. The customer can safely retry; this attempt took no payment.
     console.error('[order] FAILED to save — no order recorded:', err, {
       name, email, phone, address, city, postcode, notes, items, subtotal, shipping,
       fulfilmentMethod: isPickup ? 'pickup' : 'delivery',
@@ -375,7 +437,7 @@ export async function createOrderAndIntent(
     return {
       status: 'error',
       message:
-        'Sorry, something went wrong saving your order — please try again in a moment. You have not been charged.',
+        'Sorry, something went wrong saving your order — please try again in a moment.',
     };
   }
 }
